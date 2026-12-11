@@ -1,6 +1,8 @@
 name: obsidian-sync
-version: "1.0"
-description: Tools for reading and writing the Obsidian Sync vault through the sync API.
+version: "0.2.0"
+description: Zero-knowledge E2EE tools for reading, searching, and writing the Obsidian Sync vault.
 requires_env:
   - OBSIDIAN_SYNC_API_URL
+  - OB_SYNC_VAULT_ID
+  - OB_SYNC_VAULT_KEK
   - HERMES_API_KEY

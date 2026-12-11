@@ -181,3 +181,14 @@ async def test_realtime_hub_broadcasts_excluding_sender() -> None:
     await hub.unregister(vid, c1)
     await hub.unregister(vid, c2)
     assert (await hub.connection_counts())["active_connections"] == 0
+
+
+def test_hermes_protected_paths_blocked() -> None:
+    from app.hermes_tools import _is_protected_path
+
+    assert _is_protected_path("90-密钥凭证/passwords.md") is True
+    assert _is_protected_path("/90-密钥凭证/sub/key.md") is True
+    assert _is_protected_path(".obsidian/plugins/foo/data.json") is True
+    assert _is_protected_path(".obsidian-conflicts/note.md") is True
+    assert _is_protected_path("Inbox/Telegram.md") is False
+    assert _is_protected_path("30-开发项目/Obsidian.md") is False

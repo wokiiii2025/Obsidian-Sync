@@ -20,9 +20,17 @@ from app.hermes_agent import (
     score_candidates,
 )
 from app.models import HermesQueue, Note, NoteVersion, SyncLog, Vault
+from app.realtime import realtime_hub
 from app.security import verify_hermes_key
 
+PROTECTED_AI_PREFIXES = ("90-密钥凭证/", ".obsidian/", ".obsidian-conflicts/")
+
 router = APIRouter(prefix="/api/v1/hermes/tools", dependencies=[Depends(verify_hermes_key)])
+
+
+def _is_protected_path(path: str) -> bool:
+    norm = normalize_path(path)
+    return any(norm == p.rstrip("/") or norm.startswith(p) for p in PROTECTED_AI_PREFIXES)
 
 
 class NoteWriteRequest(BaseModel):
@@ -38,20 +46,27 @@ class QueueFailRequest(BaseModel):
     error: str = Field(min_length=1, max_length=1000)
 
 
-async def hermes_context(settings: Settings, session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID, bytes]:
-    if not settings.hermes_agent_vault_id or not settings.hermes_agent_vault_password:
-        raise HTTPException(status_code=503, detail="Hermes vault credentials are not configured")
+async def hermes_vault_id(settings: Settings, session: AsyncSession) -> uuid.UUID:
+    if not settings.hermes_agent_vault_id:
+        raise HTTPException(status_code=503, detail="Hermes vault id is not configured")
     vault_id = uuid.UUID(settings.hermes_agent_vault_id)
     vault = await session.get(Vault, vault_id)
     if vault is None:
         raise HTTPException(status_code=404, detail="Hermes vault not found")
+    return vault_id
+
+
+async def hermes_context(settings: Settings, session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID, bytes]:
+    if not settings.hermes_agent_vault_id or not settings.hermes_agent_vault_password:
+        raise HTTPException(status_code=503, detail="Hermes vault credentials are not configured")
+    vault_id = await hermes_vault_id(settings, session)
     device = await hermes_device(session, vault_id)
     return vault_id, device.id, derive_kek(settings.hermes_agent_vault_password)
 
 
 @router.get("/queue/next")
 async def queue_next(session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
-    vault_id, _device_id, _kek = await hermes_context(settings, session)
+    vault_id = await hermes_vault_id(settings, session)
     query = (
         select(HermesQueue)
         .where(HermesQueue.vault_id == vault_id, HermesQueue.status == "pending")
@@ -81,7 +96,7 @@ async def search_notes(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     vault_id, _device_id, kek = await hermes_context(settings, session)
-    index = await build_vault_index(session, vault_id, kek)
+    index = [note for note in await build_vault_index(session, vault_id, kek) if not _is_protected_path(note.path)]
     if query.strip():
         scored = score_candidates(query, index, [])
     else:
@@ -107,6 +122,8 @@ async def read_note(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     vault_id, _device_id, kek = await hermes_context(settings, session)
+    if _is_protected_path(path):
+        raise HTTPException(status_code=403, detail="Access denied: protected path")
     note, content = await find_note_by_path(session, vault_id, kek, path)
     if note is None:
         raise HTTPException(status_code=404, detail="Note not found")
@@ -117,6 +134,8 @@ async def read_note(
 async def create_note(payload: NoteWriteRequest, session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
     vault_id, device_id, kek = await hermes_context(settings, session)
     path = normalize_path(payload.path)
+    if _is_protected_path(path):
+        raise HTTPException(status_code=403, detail="Access denied: protected path")
     existing, _content = await find_note_by_path(session, vault_id, kek, path)
     if existing is not None:
         raise HTTPException(status_code=409, detail="Note already exists")
@@ -124,6 +143,7 @@ async def create_note(payload: NoteWriteRequest, session: AsyncSession = Depends
     session.add(note)
     await write_note(session, vault_id, device_id, kek, note, path, payload.content, "create")
     await session.commit()
+    await realtime_hub.broadcast_sync_available(vault_id, exclude_device_id=device_id, changed_count=1)
     return {"path": path, "operation": "create"}
 
 
@@ -131,11 +151,14 @@ async def create_note(payload: NoteWriteRequest, session: AsyncSession = Depends
 async def update_note(payload: NoteWriteRequest, session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
     vault_id, device_id, kek = await hermes_context(settings, session)
     path = normalize_path(payload.path)
+    if _is_protected_path(path):
+        raise HTTPException(status_code=403, detail="Access denied: protected path")
     note, _content = await find_note_by_path(session, vault_id, kek, path)
     if note is None:
         raise HTTPException(status_code=404, detail="Note not found")
     await write_note(session, vault_id, device_id, kek, note, path, payload.content, "update")
     await session.commit()
+    await realtime_hub.broadcast_sync_available(vault_id, exclude_device_id=device_id, changed_count=1)
     return {"path": path, "operation": "update"}
 
 
@@ -143,18 +166,21 @@ async def update_note(payload: NoteWriteRequest, session: AsyncSession = Depends
 async def append_note(payload: NoteAppendRequest, session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
     vault_id, device_id, kek = await hermes_context(settings, session)
     path = normalize_path(payload.path)
+    if _is_protected_path(path):
+        raise HTTPException(status_code=403, detail="Access denied: protected path")
     note, content = await find_note_by_path(session, vault_id, kek, path)
     if note is None or content is None:
         raise HTTPException(status_code=404, detail="Note not found")
     next_content = append_hermes_block(content, payload.content, payload.heading or "Hermes")
     await write_note(session, vault_id, device_id, kek, note, path, next_content, "update")
     await session.commit()
+    await realtime_hub.broadcast_sync_available(vault_id, exclude_device_id=device_id, changed_count=1)
     return {"path": path, "operation": "append"}
 
 
 @router.post("/queue/{item_id}/complete")
 async def complete_queue_item(item_id: int, session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
-    vault_id, _device_id, _kek = await hermes_context(settings, session)
+    vault_id = await hermes_vault_id(settings, session)
     item = await session.get(HermesQueue, item_id)
     if item is None or item.vault_id != vault_id:
         raise HTTPException(status_code=404, detail="Queue item not found")
@@ -172,7 +198,7 @@ async def fail_queue_item(
     session: AsyncSession = Depends(get_session),
     settings: Settings = Depends(get_settings),
 ) -> dict:
-    vault_id, _device_id, _kek = await hermes_context(settings, session)
+    vault_id = await hermes_vault_id(settings, session)
     item = await session.get(HermesQueue, item_id)
     if item is None or item.vault_id != vault_id:
         raise HTTPException(status_code=404, detail="Queue item not found")

@@ -4,8 +4,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=hermes
-WorkingDirectory=/home/obsidian-server
-Environment=HOME=/home/hermes
-Environment=HERMES_HOME=/home/hermes/.hermes
-ExecStart=/home/hermes/.hermes/plugins/obsidian-sync/bin/process-queue.sh
+User=root
+Group=root
+WorkingDirectory=/root/.hermes
+Environment=HOME=/root
+Environment=HERMES_HOME=/root/.hermes
+ExecStart=/root/.hermes/plugins/obsidian-sync/bin/process-queue.sh

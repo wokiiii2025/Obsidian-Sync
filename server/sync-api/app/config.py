@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     register_invite_code: str = ""
     allow_legacy_password_login: bool = True
     rate_limit_enabled: bool = True
-    cors_allow_origins: str = "app://obsidian.md,capacitor://localhost,http://localhost,https://ob.bestool.cc"
+    cors_allow_origins: str = "app://obsidian.md,capacitor://localhost,https://localhost,http://localhost,https://ob.bestool.cc"
 
     # Content-addressed encrypted blob offloading (reduces PostgreSQL bloat)
     blob_storage_dir: str = "/app/blobs"

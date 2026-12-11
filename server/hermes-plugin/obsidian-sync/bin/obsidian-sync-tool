@@ -1,42 +1,15 @@
-#!/usr/bin/env python3
+#!/usr/local/lib/hermes-agent/venv/bin/python
+import importlib.util
 import json
-import os
 import sys
-import urllib.parse
-import urllib.request
+from pathlib import Path
 
-
-API_URL = os.environ.get("OBSIDIAN_SYNC_API_URL", "http://127.0.0.1:46990").rstrip("/")
-API_KEY = os.environ.get("HERMES_API_KEY", "")
-
-
-def main() -> int:
-    if len(sys.argv) < 2:
-        print(json.dumps({"success": False, "error": "missing command"}))
-        return 2
-    command = sys.argv[1]
-    if command == "queue-next":
-        return output(request_json("GET", "/api/v1/hermes/tools/queue/next"))
-    if command == "search":
-        query = arg("--query") or " ".join(sys.argv[2:])
-        return output(request_json("GET", "/api/v1/hermes/tools/notes/search", query={"query": query, "limit": arg("--limit", "8")}))
-    if command == "read":
-        return output(request_json("GET", "/api/v1/hermes/tools/notes/read", query={"path": arg("--path") or pos(2)}))
-    if command in {"create", "update", "append", "fail"}:
-        payload = read_stdin_json()
-        if command == "fail":
-            item_id = payload.pop("item_id", payload.pop("id", None)) or arg("--item-id") or arg("--id") or pos(2)
-            return output(request_json("POST", f"/api/v1/hermes/tools/queue/{int(item_id)}/fail", body=payload))
-        if not payload:
-            payload = {"path": arg("--path") or pos(2), "content": arg("--content") or pos(3)}
-            if command == "append":
-                payload["heading"] = arg("--heading", "Hermes")
-        return output(request_json("POST", f"/api/v1/hermes/tools/notes/{command}", body=payload))
-    if command == "complete":
-        item_id = arg("--item-id") or arg("--id") or pos(2)
-        return output(request_json("POST", f"/api/v1/hermes/tools/queue/{int(item_id)}/complete", body={}))
-    print(json.dumps({"success": False, "error": f"unknown command: {command}"}))
-    return 2
+PLUGIN_INIT = Path(__file__).resolve().parent.parent / "__init__.py"
+spec = importlib.util.spec_from_file_location("obsidian_sync_plugin", PLUGIN_INIT)
+assert spec and spec.loader
+plugin = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = plugin
+spec.loader.exec_module(plugin)
 
 
 def arg(name: str, default: str = "") -> str:
@@ -51,40 +24,51 @@ def pos(index: int, default: str = "") -> str:
 
 
 def read_stdin_json() -> dict:
+    if sys.stdin.isatty():
+        return {}
     raw = sys.stdin.read().strip()
     if not raw:
         return {}
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"invalid JSON stdin: {exc}") from exc
+    payload = json.loads(raw)
     return payload if isinstance(payload, dict) else {}
-
-
-def request_json(method: str, path: str, query: dict | None = None, body: dict | None = None) -> dict:
-    if not API_KEY:
-        return {"success": False, "error": "HERMES_API_KEY is not configured"}
-    url = f"{API_URL}{path}"
-    if query:
-        clean_query = {key: value for key, value in query.items() if value not in {None, ""}}
-        url = f"{url}?{urllib.parse.urlencode(clean_query)}"
-    data = None
-    headers = {"X-API-Key": API_KEY, "Accept": "application/json"}
-    if body is not None:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            payload = response.read().decode("utf-8")
-            return {"success": True, "data": json.loads(payload) if payload else None}
-    except Exception as exc:
-        return {"success": False, "error": str(exc)}
 
 
 def output(payload: dict) -> int:
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if payload.get("success") else 1
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return output({"success": False, "error": "missing command"})
+    cmd = sys.argv[1]
+    if cmd == "queue-next":
+        return output(plugin.tool_queue_next({}))
+    if cmd == "list":
+        return output(plugin.tool_list_notes({"prefix": arg("--prefix"), "limit": int(arg("--limit", "100"))}))
+    if cmd == "search":
+        query = arg("--query") or " ".join(sys.argv[2:])
+        return output(plugin.tool_search_notes({"query": query, "limit": int(arg("--limit", "8"))}))
+    if cmd == "read":
+        return output(plugin.tool_read_note({"path": arg("--path") or pos(2)}))
+    if cmd in {"create", "update", "append", "fail"}:
+        payload = read_stdin_json()
+        if cmd == "fail":
+            item_id = payload.pop("item_id", payload.pop("id", None)) or arg("--item-id") or arg("--id") or pos(2)
+            return output(plugin.tool_fail_queue({"item_id": int(item_id), "error": payload.get("error") or arg("--error") or pos(3) or "Failed"}))
+        if not payload:
+            payload = {"path": arg("--path") or pos(2), "content": arg("--content") or pos(3)}
+            if cmd == "append":
+                payload["heading"] = arg("--heading", "Hermes")
+        if cmd == "create":
+            return output(plugin.tool_create_note(payload))
+        if cmd == "update":
+            return output(plugin.tool_update_note(payload))
+        return output(plugin.tool_append_note(payload))
+    if cmd == "complete":
+        item_id = arg("--item-id") or arg("--id") or pos(2)
+        return output(plugin.tool_complete_queue({"item_id": int(item_id)}))
+    return output({"success": False, "error": f"unknown command: {cmd}"})
 
 
 if __name__ == "__main__":
