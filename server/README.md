@@ -1,245 +1,132 @@
-# Obsidian Sync Server
+# Obsidian Sync Server (v0.2.0)
 
-Phase 1 implements the sync server described in `../Docs/obsidian-sync-design.md`.
+Self-hosted, zero-knowledge sync server built with FastAPI, SQLAlchemy (async), and PostgreSQL, with content-addressed encrypted blob storage, WebSocket real-time push notifications, and hardened authentication.
 
 ## What is included
 
-- FastAPI service under `sync-api/`
-- PostgreSQL schema in `init.sql`
-- Docker Compose deployment with PostgreSQL, API, and Nginx
-- JWT authentication for Obsidian clients
-- Stable client instance IDs for reusing device records across repeated logins
-- API-key protected Hermes merge queue endpoint
-- Incremental sync log and version-vector conflict detection
-- Telegram intake service that receives Bot webhooks and queues messages for Hermes
-- Token-protected web admin panel with database statistics, Hermes queue visibility, and backups
+- `sync-api/` — FastAPI zero-knowledge sync API (`v0.2.0`) with automatic idempotent startup DDL migrations
+- `init.sql` — Base PostgreSQL schema
+- `docker-compose.yml` & `docker-compose.prod.yml` — Containerized deployment (mounting `./blobs:/app/blobs` and `./backups:/app/backups`)
+- `nginx.conf` — Reverse proxy template including dedicated WebSocket upgrade block for `/api/v1/sync/ws`
+- `telegram-bot/` — Optional Telegram Bot intake service queuing items into `hermes_queue`
+- `hermes-plugin/obsidian-sync/` — Zero-knowledge Hermes Agent plugin (`toolset: obsidian_sync`, client-side E2EE)
+- `mcp-bridge/` — Standalone local zero-knowledge MCP server (`obsidian_zk_mcp.py`)
 
-The server stores encrypted note payloads only. Clients are responsible for deriving keys and encrypting paths, content, and DEKs before upload.
+The server stores encrypted paths, encrypted content, and encrypted DEKs only. With `ALLOW_LEGACY_PASSWORD_LOGIN=false` and zero-knowledge Hermes/MCP clients, the server never receives or stores the user's vault master password.
 
-## Run locally
+## Quick Start
 
-1. Copy `.env.example` to `.env`.
-2. Replace every value with a strong secret.
-3. Start the stack:
+1. Copy `.env.example` to `.env` and set strong random secrets (`DB_PASSWORD`, `JWT_SECRET`, `HERMES_API_KEY`, `ADMIN_TOKEN`).
+2. Start the stack:
 
 ```bash
-docker compose up --build -d
+docker compose -f docker-compose.prod.yml up --build -d
 ```
 
-4. Check health:
+3. Verify health:
 
 ```bash
 curl http://127.0.0.1:8080/health
+# {"status":"ok","version":"0.2.0"}
 ```
 
-## API
+## Security & Hardening Configuration (`.env`)
 
-Base URL: `/api/v1`
+| Variable | Default | Purpose |
+|---|---|---|
+| `ALLOW_REGISTER` | `false` | Disables public vault registration unless explicitly enabled or an invite code matches |
+| `REGISTER_INVITE_CODE` | `""` | Optional invite token sent via `X-Register-Invite` header when `ALLOW_REGISTER=false` |
+| `ALLOW_LEGACY_PASSWORD_LOGIN` | `true` | Set to `false` once all devices are upgraded to `v0.2.0` (`auth_key` login only) |
+| `RATE_LIMIT_ENABLED` | `true` | Enables sliding-window IP rate limits and exponential lockout on repeated auth/admin failures |
+| `CORS_ALLOW_ORIGINS` | `app://obsidian.md,capacitor://localhost,https://localhost,http://localhost,https://ob.bestool.cc` | Explicit CORS origin allowlist (covers Desktop Electron, iOS Capacitor, Android Capacitor) |
+| `JWT_EXPIRE_MINUTES` | `1440` | Access token lifetime for refresh-capable `v0.2.0` clients (24h) |
+| `LEGACY_JWT_EXPIRE_MINUTES` | `259200` | Fallback access token TTL for legacy `v0.1.x` clients (180d) |
+| `REFRESH_TOKEN_EXPIRE_DAYS` | `365` | Rotating refresh token lifetime (30s grace window + replay revocation) |
+| `PAIRING_CODE_EXPIRE_SECONDS` | `300` | Single-use device pairing code TTL (5 min) |
+| `BLOB_STORAGE_DIR` | `/app/blobs` | Content-addressed SHA-256 encrypted blob directory |
+| `BLOB_INLINE_THRESHOLD_BYTES` | `65536` | Encrypted payloads larger than this threshold are offloaded from PostgreSQL to disk blobs |
 
-- `POST /auth/register`
-- `POST /auth/login`
-- `GET /sync/changes?since=<ISO timestamp>&until=<checkpoint>&cursor=<sync_log_id>&limit=100`
-- `POST /sync/push`
-- `POST /sync/resolve`
-- `POST /hermes/merge`
-- `GET /hermes/queue?status=pending&limit=20`
-- `POST /hermes/queue/{item_id}/complete`
+## API Endpoints
 
-## Web admin panel
+Base path: `/api/v1`
 
-The Sync API serves a lightweight admin panel at:
+### Authentication & Devices
+- `GET /auth/params?vault_id=<uuid>` — Fetch vault `crypto_version`, `kdf_salt`, and `has_auth_key` (returns deterministic fake salt for unknown IDs to prevent enumeration)
+- `POST /auth/register` — Register a new vault (`crypto_version=2`, HKDF `auth_key`, random salt; gated by `ALLOW_REGISTER` / `X-Register-Invite`)
+- `POST /auth/login` — Authenticate with HKDF `auth_key` (or legacy password only when `ALLOW_LEGACY_PASSWORD_LOGIN=true`), returning short-lived access token + rotating refresh token
+- `POST /auth/refresh` — Rotate refresh token and issue a fresh access token
+- `POST /auth/logout` — Revoke refresh token for current device
+- `POST /auth/upgrade-auth` — Enroll `auth_verifier_hash` for an existing authenticated v1 vault
+- `POST /auth/pairing` — Create a 5-minute single-use pairing code
+- `POST /auth/pairing/claim` — Claim a pairing code from a new device
+- `GET /devices` & `DELETE /devices/{device_id}` — List and revoke devices
 
-```text
-GET /admin
-```
+### Sync, Snapshots, History & Real-Time
+- `WS /sync/ws` — Real-time sync wakeup channel; authenticates via first JSON frame `{"type":"auth","token":"..."}` (never in URL query string) and broadcasts `{"type":"sync_available"}` after pushes
+- `GET /sync/changes?since=<ISO>&until=<checkpoint>&cursor=<id>&limit=100` — Incremental change feed with `log_gap` and `min_available_synced_at` detection
+- `GET /sync/snapshot?offset=0&limit=50` — Paginated full encrypted snapshot for initial sync or log-gap recovery (transparently resolves offloaded blobs)
+- `POST /sync/push` — Push encrypted `create` / `update` / `delete` / `rename` (`old_path_hash`) changes with version-vector conflict detection, blob offloading, and WebSocket broadcast
+- `POST /sync/resolve` — Resolve a version-vector conflict
+- `GET /sync/history?path_hash=<hash>`, `GET /sync/history/{version_id}`, `POST /sync/history/{version_id}/restore` — Encrypted version history and restore
 
-Required environment:
+### Hermes Queue & Tools (`X-API-Key: $HERMES_API_KEY`)
+- `POST /hermes/merge` — Enqueue an external/Telegram message into `hermes_queue`
+- `GET /hermes/tools/queue/next` — Fetch next pending queue item (does **not** require `HERMES_AGENT_VAULT_PASSWORD`)
+- `POST /hermes/tools/queue/{item_id}/complete` & `POST /hermes/tools/queue/{item_id}/fail` — Mark queue items complete or failed (does **not** require vault password)
+
+## Content-Addressed Blob Storage
+
+Payloads exceeding `BLOB_INLINE_THRESHOLD_BYTES` (default 64KB) are stored encrypted on disk at `BLOB_STORAGE_DIR/<sha256[:2]>/<sha256>.blob` with atomic writes and SHA-256 deduplication across notes and `note_versions`.
+
+To migrate historical inline payloads out of PostgreSQL into blobs:
 
 ```bash
-ADMIN_TOKEN=<strong-random-token>
+curl -X POST -H "X-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8080/admin/api/blobs/migrate
 ```
 
-Open `/admin`, enter the admin token, and the panel can show:
+Follow up with `VACUUM FULL notes;` and `VACUUM FULL note_versions;` in PostgreSQL to reclaim disk space.
 
-- vault, device, active file, deleted file, version, and sync-log counts;
-- Hermes queue counts and recent queue items;
-- local backup configuration and recent backup files;
-- a manual `Run backup now` action.
+## Reverse Proxy / WebSocket Setup
 
-The token is sent as the `X-Admin-Token` header for admin API requests. If `ADMIN_TOKEN` is empty, the admin API returns `503` so the panel cannot expose server data accidentally.
+Ensure your reverse proxy (Nginx / OpenResty) forwards WebSocket upgrades for `/api/v1/sync/ws` with a long read timeout (see `server/nginx.conf`):
 
-## Database backups
+```nginx
+location = /api/v1/sync/ws {
+    proxy_pass http://sync-api:8000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
+```
 
-Backups run inside the `sync-api` container by using `pg_dump` against `DATABASE_URL`. The Docker image includes `postgresql-client` and `rclone`.
+## Web Admin Panel & Backups
 
-Default environment:
+The token-protected admin panel is served at `GET /admin` (API header `X-Admin-Token`, rate-limited and constant-time verified). It displays:
+
+- Vault, device, active/deleted note, version, and sync-log counts
+- Blob storage statistics (`blob_count`, `total_bytes`) and migration endpoint
+- Live WebSocket connection metrics (`active_connections`, `connected_vaults`)
+- Active security flags (`allow_register`, `allow_legacy_password_login`, `rate_limit_enabled`)
+- Hermes queue status, manual backup trigger, and Google Drive OAuth status
+
+Each backup archive (`obsidian-sync-YYYYMMDD-HHMMSS.zip`) bundles both the PostgreSQL custom dump (`*.dump`) and the `blobs/` directory, and optionally uploads to Google Drive via OAuth (`ADMIN_GOOGLE_*`) or `rclone` fallback.
+
+## Zero-Knowledge Hermes & AI Integration
+
+Recommended mode keeps `HERMES_AGENT_ENABLED=false` and `HERMES_AGENT_VAULT_PASSWORD=` empty on `sync-api`:
+
+- **Hermes Agent on VPS/local**: Install `server/hermes-plugin/obsidian-sync/` (`hermes plugins enable obsidian-sync`). It performs client-side E2EE using `OB_SYNC_VAULT_KEK`, authenticates via HKDF `auth_key` + Refresh Token, blocks protected folders (`90-密钥凭证/`, `.obsidian/`, `.obsidian-conflicts/`), and pushes writes through `/api/v1/sync/push` so all Obsidian devices receive updates in <1s. See `server/hermes-plugin/obsidian-sync/README.md`.
+- **Standalone local MCP bridge**: Run `server/mcp-bridge/obsidian_zk_mcp.py` on your trusted workstation for Claude Desktop, Cursor, or Cherry Studio. See `server/mcp-bridge/README.md`.
+
+## Testing
 
 ```bash
-ADMIN_BACKUP_ENABLED=false
-ADMIN_BACKUP_INTERVAL_HOURS=24
-ADMIN_BACKUP_DIRECTORY=/app/backups
-ADMIN_BACKUP_KEEP_LOCAL=3
-ADMIN_BACKUP_TIMEOUT_SECONDS=600
+cd server/sync-api
+PYTHONPATH=. pytest -v tests/
 ```
-
-Compose mounts local backup files to:
-
-```text
-server/backups/
-```
-
-The backup file format is PostgreSQL custom dump (`*.dump`). To restore one manually:
-
-```bash
-pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL" backups/obsidian-sync-YYYYMMDD-HHMMSS.dump
-```
-
-Manual backups are always available from the admin panel. `ADMIN_BACKUP_ENABLED=true` only controls the background scheduled backup loop. Leave it as `false` if backups should run only when an administrator clicks the button. `ADMIN_BACKUP_KEEP_LOCAL` controls how many recent zip backups are retained locally and, when Google Drive OAuth is connected, in the Google Drive backup folder.
-
-### Google Drive backup
-
-Google Drive backup can be connected directly from the web admin panel through Google OAuth.
-
-Create an OAuth 2.0 Client in Google Cloud Console:
-
-1. Enable the Google Drive API.
-2. Configure the OAuth consent screen.
-3. Create an OAuth client with type `Web application`.
-4. Add the authorized redirect URI:
-
-```text
-https://<your-domain>/admin/google/callback
-```
-
-If the service is exposed only by IP and plain HTTP, Google may reject the redirect URI. A real HTTPS domain is recommended for this flow.
-
-Set:
-
-```bash
-ADMIN_PUBLIC_URL=https://<your-domain>
-ADMIN_GOOGLE_CLIENT_ID=<google-oauth-client-id>
-ADMIN_GOOGLE_CLIENT_SECRET=<google-oauth-client-secret>
-ADMIN_GOOGLE_TOKEN_FILE=/app/backups/google-drive-token.json
-ADMIN_GOOGLE_DRIVE_FOLDER_NAME=Obsidian Sync Backups
-```
-
-Then restart the API service, open `/admin`, and click `Connect Google Drive`. The service requests the `https://www.googleapis.com/auth/drive.file` scope, stores the refresh token in `ADMIN_GOOGLE_TOKEN_FILE`, and uploads every successful manual backup to the configured Drive folder. Scheduled backups are uploaded too if `ADMIN_BACKUP_ENABLED=true`.
-
-The older rclone integration is still supported as a fallback. If direct Google Drive OAuth is connected, direct Google Drive upload is preferred over rclone.
-
-#### rclone fallback
-
-Google Drive backup is also supported through `rclone`. This keeps Google OAuth credentials out of the application database and lets the same backup job target other storage providers later.
-
-Create the mounted config directory on the server:
-
-```bash
-mkdir -p /home/obsidian-server/rclone
-```
-
-Run rclone config interactively and create a remote named `gdrive`:
-
-```bash
-docker run --rm -it \
-  -v /home/obsidian-server/rclone:/config/rclone \
-  rclone/rclone config
-```
-
-Then set:
-
-```bash
-ADMIN_BACKUP_RCLONE_REMOTE=gdrive:obsidian-sync-backups
-```
-
-Restart the API service:
-
-```bash
-docker compose -f docker-compose.prod.yml up -d sync-api
-```
-
-When `ADMIN_BACKUP_RCLONE_REMOTE` is configured, every successful local database backup is copied to the configured Google Drive folder.
-
-## Telegram Bot intake
-
-The `telegram-bot/` service receives Telegram Bot webhooks, normalizes text, links, captions, and attachment metadata into Markdown, then queues the item through `POST /api/v1/hermes/merge`.
-
-Required environment:
-
-```bash
-TELEGRAM_BOT_TOKEN=<bot-token-from-botfather>
-TELEGRAM_WEBHOOK_SECRET=<random-secret-path-token>
-TELEGRAM_VAULT_ID=<vault-uuid>
-HERMES_API_KEY=<same-key-used-by-sync-api>
-```
-
-Optional environment:
-
-```bash
-TELEGRAM_ALLOWED_CHAT_IDS=-1001234567890,-1009876543210
-TELEGRAM_TARGET_NOTE_PATH=Inbox/Telegram.md
-TELEGRAM_REPLY_ON_QUEUE=true
-TELEGRAM_DELETE_AFTER_QUEUE=false
-TELEGRAM_POLLING_ENABLED=true
-TELEGRAM_SKIP_PENDING_ON_START=true
-```
-
-## Server-side Hermes Agent
-
-For fully automatic processing without keeping Obsidian open, enable the server-side Hermes Agent in the Sync API service. This gives the server-side agent vault encryption access, so it changes the security model from strict zero-knowledge to an explicitly authorized server agent.
-
-```bash
-HERMES_AGENT_ENABLED=true
-HERMES_AGENT_VAULT_ID=<vault-uuid>
-HERMES_AGENT_VAULT_PASSWORD=<vault-password>
-HERMES_AGENT_INTERVAL_SECONDS=60
-HERMES_AGENT_CREATE_FOLDER=Inbox/Hermes
-HERMES_AGENT_INBOX_PATH=Inbox/Telegram.md
-HERMES_AGENT_APPEND_SCORE_THRESHOLD=6
-```
-
-When enabled, the agent:
-
-- consumes pending Hermes queue items automatically;
-- decrypts the vault index using the configured vault password;
-- routes content by keyword rules and existing-note similarity;
-- appends to matching Markdown notes or creates new notes;
-- encrypts the result using the same client-compatible format;
-- writes note versions and sync logs so other devices download the change.
-
-Recommended first-run mode is polling. It does not require an HTTPS domain; the server actively pulls updates from Telegram.
-
-Webhook endpoint:
-
-```text
-POST /telegram/webhook/<TELEGRAM_WEBHOOK_SECRET>
-```
-
-Set the Telegram webhook after exposing the bot service over HTTPS:
-
-```bash
-curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
-  -d "url=https://<domain>/telegram/webhook/$TELEGRAM_WEBHOOK_SECRET" \
-  -d "secret_token=$TELEGRAM_WEBHOOK_SECRET"
-```
-
-If polling is enabled, the service deletes any existing webhook on startup and reads new updates with `getUpdates`.
-
-Current behavior:
-
-- Allowed chat filtering is controlled by `TELEGRAM_ALLOWED_CHAT_IDS`.
-- Messages are queued into the Hermes queue target note, defaulting to `Inbox/Telegram.md`.
-- If the server-side Hermes Agent is enabled, it automatically routes, merges, encrypts, and syncs queued items without Obsidian being open.
-- If the server-side Hermes Agent is disabled, the Obsidian plugin can run the local Hermes Agent automation while Obsidian is open and unlocked.
-- Bot can reply with the queue id after successful intake.
-- Bot can delete the original Telegram message after successful intake if enabled.
-- Actual AI extraction is intentionally left for a later Hermes worker stage.
-
-Binary encrypted fields are encoded as base64 in JSON:
-
-- `encrypted_path`
-- `encrypted_content`
-- `encrypted_dek`
-
-## Deployment note
-
-The supplied `nginx.conf` proxies HTTP. For production, terminate TLS at Nginx or another reverse proxy before exposing the service publicly.

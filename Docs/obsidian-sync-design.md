@@ -589,3 +589,18 @@ PROJECT_DIR=/home/<project-dir>
 ```
 已有postgres容器：
 2e2ba8cbabc4   postgres:18.1-alpine                    "docker-entrypoint.s…"   6 months ago   Up 3 days (healthy)     0.0.0.0:5432->5432/tcp     1Panel-postgresql-cDnZ
+
+---
+
+## 十一、v0.2.0 生产架构演进说明（2026-12 已落地）
+
+在完成初代 MVP 后，系统已按生产安全与多端体验标准升级至 **v0.2.0**，核心演进如下：
+
+| 领域 | v0.1.x 初代实现 | v0.2.0 现网实现 |
+|---|---|---|
+| **认证与密钥模型** | 登录直传主密码，单层 KEK，长效静态 JWT | Argon2id + HKDF 密钥分离（`AuthKey` / `EncKey` / `PathKey`），新库支持随机 Salt + HMAC-SHA256 路径哈希，旧库通过 `/auth/upgrade-auth` 无感升级；上线后关闭 `ALLOW_LEGACY_PASSWORD_LOGIN` |
+| **会话与凭证存储** | 长效 JWT，过期无自动刷新，仅桌面 Electron `safeStorage` | 24h 短效 Access Token + 365d 轮换 Refresh Token（30s 重试宽限 + 重放吊销）；客户端优先接入跨平台 `app.secretStorage`（Desktop + iOS + Android），新增 5 分钟一次性配对码登录 |
+| **边缘安全防护** | 开放注册，无内置限流 | 默认关闭公网注册（`ALLOW_REGISTER=false` + 可选邀请码），滑动窗口 IP 限流 + 登录/管理端失败指数锁定，`/auth/params` 防枚举假 Salt，严格 CORS 白名单与安全响应头 |
+| **存储与备份** | 全部密文内联在 PostgreSQL `BYTEA` | >64KB 加密载荷自动剥离到 SHA-256 内容寻址去重磁盘 Blob（`/app/blobs`），显著缩减 PostgreSQL 体积，支持在线历史迁移与 `pg_dump + blobs/` 一体化备份至 Google Drive |
+| **实时性与一致性** | 仅定时轮询，冲突仅生成副本，改名拆成删+增 | 新增 `/api/v1/sync/ws`（首帧 JSON 鉴权）实现多端秒级唤醒；新增 `log_gap` 检测 + `/sync/snapshot` 快照追平、本地基线缓存 + Markdown 三方自动合并 + 可视 Diff 弹窗、原子 `rename`、SHA-256 `contentHash` 变更判重及备用服务器故障转移 |
+| **AI / Hermes 集成** | 服务端持有 Vault 明文密码解密 | `sync-api` 移除主密码，队列接口免密码运行；Hermes 原生插件升级为客户端侧零知识 E2EE（`OB_SYNC_VAULT_KEK`）并新增独立本地 MCP 桥接（`server/mcp-bridge/obsidian_zk_mcp.py`），硬隔离 `90-密钥凭证/` 等敏感目录 |

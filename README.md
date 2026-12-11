@@ -1,87 +1,60 @@
-# Obsidian Sync
+# Obsidian Sync (v0.2.0)
 
-Self-hosted Obsidian sync with a FastAPI/PostgreSQL server and an Obsidian desktop plugin.
+Self-hosted, end-to-end encrypted Obsidian sync with a FastAPI/PostgreSQL server, cross-platform Obsidian plugin (Desktop + iOS + Android), real-time WebSocket wakeup, zero-knowledge Hermes integration, and standalone local MCP bridge.
 
-- `server/` - FastAPI + PostgreSQL sync server
-- `server/telegram-bot/` - Telegram webhook intake service
-- `client/obsidian-plugin/` - Obsidian plugin
-- `Docs/obsidian-sync-design.md` - original product and architecture design
+## Repository Layout
 
-## Current Features
+- `server/sync-api/` — FastAPI + PostgreSQL zero-knowledge sync server (`v0.2.0`)
+- `server/telegram-bot/` — Telegram intake service that queues channel/group items into `hermes_queue`
+- `server/hermes-plugin/obsidian-sync/` — Zero-knowledge Hermes Agent native plugin (9 tools, client-side E2EE)
+- `server/mcp-bridge/` — Standalone local MCP server (`obsidian_zk_mcp.py`) for connecting AI clients without exposing vault passwords to the VPS
+- `client/obsidian-plugin/` — Cross-platform Obsidian plugin (`v0.2.0`)
+- `Docs/obsidian-sync-design.md` — Product & architecture design (with v0.2.0 evolution summary)
+- `Docs/plugin-usage.zh.md` — 中文插件使用说明
 
-- Account registration and login against the sync server.
-- End-to-end encrypted file sync. The server stores encrypted paths and encrypted content only.
-- Markdown notes and binary attachments are both supported.
-- Manual sync, periodic sync, and automatic sync after local file changes.
-- Status bar sync icon in Obsidian with clickable manual sync.
-- Sync status and statistics in the plugin settings page.
-- Recent sync history in the plugin settings page.
-- Encrypted version history with restore for the active file.
-- Tracked conflict copies with open/restore actions.
-- Device list and revoke-device support.
-- Stable client instance IDs so repeated login from the same install reuses the same server device record.
-- File-type selective sync.
-- English and Chinese UI.
-- Configurable attachment management with automatic link rewriting.
-- Custom attachment type folder mappings.
-- Orphan attachment scanning.
-- First-run confirmation before organizing existing attachments.
-- Confirmed orphan cleanup to the system trash.
-- Telegram Bot intake service for queuing channel/group messages into the Hermes queue, with server-side Hermes Agent automation for routing, merging, creating, and syncing notes.
-- Server web admin panel for sync statistics, Hermes queue visibility, manual backups, optional scheduled backups, and optional Google Drive backup upload through rclone.
+## Key Capabilities (v0.2.0)
+
+### Zero-Knowledge Security & Authentication
+- **HKDF key separation**: Clients derive `AuthKey` (sent to server) and `EncKey` / `PathKey` (never leave the device) from Argon2id + HKDF. New vaults (`crypto_version=2`) use random 32-byte per-vault salts and HMAC-SHA256 path hashes; existing v1 vaults upgrade smoothly via `/api/v1/auth/upgrade-auth`.
+- **Short-lived Access Token + Rotating Refresh Token**: 24-hour JWT access tokens paired with 365-day opaque rotating refresh tokens (30-second retry grace window + replay detection + `/api/v1/auth/logout`). Clients proactively refresh 10 minutes before expiry.
+- **Hardened server perimeter**: Public registration disabled by default (`ALLOW_REGISTER=false`, optional invite code header), sliding-window IP rate limiting + exponential auth failure lockout, constant-time token comparison, anti-enumeration deterministic fake salts on `/auth/params`, strict CORS allowlist, and security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`).
+- **One-time device pairing links**: 5-minute single-use pairing codes (`ob-zk-sync://pair?...`) for fast multi-device onboarding.
+- **Cross-platform secret storage**: Uses Obsidian native `app.secretStorage` (Desktop + iOS + Android) with Electron `safeStorage` fallback.
+
+### Real-Time Sync, Storage & Conflict Resolution
+- **Sub-second WebSocket wakeup**: `/api/v1/sync/ws` authenticates via the first JSON frame (tokens never appear in query strings/access logs) and notifies connected devices immediately after pushes.
+- **Content-addressed SHA-256 Blob storage**: Encrypted payloads >64KB are transparently offloaded to deduplicated disk blobs (`/app/blobs`), dramatically shrinking PostgreSQL size and included automatically in backups.
+- **3-way Markdown auto-merge + visual Diff modal**: Local base snapshots (`.obsidian/zero-knowledge-sync-bases.json`) enable automatic line-level 3-way merge for non-overlapping Markdown edits, falling back to tracked conflict copies with an interactive side-by-side Diff modal.
+- **Atomic rename & contentHash deduplication**: Local renames preserve note history instead of splitting into delete+create; SHA-256 content hashes avoid redundant uploads on `mtime` jitter.
+- **Log-gap protection & snapshot reconciliation**: Detects sync-log truncation (`log_gap`) and reconciles cleanly via `/api/v1/sync/snapshot`.
+- **Multi-server failover**: Clients support backup server URLs with automatic retry/failover on network or 5xx errors.
+
+### Vault Management, Backups & AI Integrations
+- **Full file & attachment support**: Markdown notes, binary attachments, selective sync by type, managed attachment organization with automatic link rewriting, orphan attachment scanning, and confirmed cleanup to system trash.
+- **Encrypted version history & device management**: Active-file version listing/restore, stable client instance IDs, and device revocation.
+- **Admin panel & automated backups**: Token-protected `/admin` UI showing DB/blob/WebSocket/security metrics, blob migration trigger, scheduled `pg_dump` + `blobs/` ZIP backups, and direct Google Drive OAuth (or rclone) upload.
+- **Zero-knowledge AI access**:
+  - **Hermes Plugin** (`server/hermes-plugin/obsidian-sync/`): Native Hermes toolset performing client-side E2EE with `OB_SYNC_VAULT_KEK`, blocking protected folders (`90-密钥凭证/`, `.obsidian/`, `.obsidian-conflicts/`), and pushing updates via `/api/v1/sync/push` for <1s sync to all devices.
+  - **Local MCP Bridge** (`server/mcp-bridge/obsidian_zk_mcp.py`): Stdio JSON-RPC 2.0 MCP server for Claude Desktop, Cursor, Cherry Studio, or Hermes without placing vault passwords on the server.
 
 ## Attachment Management
 
-The plugin can move images, PDFs, audio, video, archives, and other attachments into a managed attachment folder, then rewrite Markdown and Obsidian wiki links to the new paths.
-
-Settings:
+The plugin can move images, PDFs, audio, video, archives, and other attachments into a managed attachment folder and rewrite Markdown/wiki links (`![[photo.png]]`, `![photo](photo.png)`).
 
 | Setting | Description | Example |
 |---|---|---|
 | Attachment folder | Base folder for managed attachments | `Attachments` |
-| Attachment organization | How attachments are grouped under the base folder | Single folder / By type / By date / By type and date |
-| Attachment date format | Date path format used by date-based modes | `YYYY/MM/DD` or `YYYY-MM-DD` |
+| Attachment organization | Grouping rule under base folder | Single folder / By type / By date / By type and date |
+| Attachment date format | Date segment format | `YYYY-MM-DD` or `YYYY/MM/DD` |
 | Attachment type folders | Extension-to-folder mapping | `images: png, jpg, webp` |
 
-Organization examples:
-
-| Mode | Date format | Result |
-|---|---|---|
-| Single folder | Not used | `Attachments/photo.png` |
-| By type | Not used | `Attachments/images/photo.png` |
-| By date | `YYYY-MM-DD` | `Attachments/2026-06-24/photo.png` |
-| By type and date | `YYYY/MM/DD` | `Attachments/images/2026/06/24/photo.png` |
-| By type and date | `YYYY-MM-DD` | `Attachments/images/2026-06-24/photo.png` |
-
-Built-in type folders:
-
-| Type folder | Extensions |
-|---|---|
-| `images` | `png`, `jpg`, `jpeg`, `gif`, `webp`, `svg`, `bmp`, `avif` |
-| `documents` | `pdf`, `doc`, `docx`, `ppt`, `pptx`, `xls`, `xlsx`, `csv` |
-| `audio` | `mp3`, `wav`, `m4a`, `flac`, `ogg`, `aac` |
-| `video` | `mp4`, `mov`, `mkv`, `webm`, `avi` |
-| `archives` | `zip`, `rar`, `7z`, `tar`, `gz` |
-| `files` | Other file types |
-
-When a note references `![[photo.png]]` or `![photo](photo.png)`, and the file is moved to a managed attachment path, the plugin rewrites the reference to the final path.
-
-On first use, the plugin prompts before organizing existing unmanaged attachments. The settings page also includes manual organize, orphan scan, and confirmed cleanup actions. Cleanup moves orphan files to the system trash instead of permanently deleting them.
-
-## Useful Future Extensions
-
-High-value improvements to consider next:
-
-| Area | Feature | Value |
-|---|---|---|
-| Selective sync | Include/exclude folders from the settings UI | Useful for large vaults, private folders, and generated files |
-| Bandwidth | Chunked upload/download for large attachments | More reliable for videos and large PDFs |
-| Security | OS keychain integration for the unlock key | Avoids keeping the password workflow too manual |
-| Recovery | Export/import encrypted backup package | Adds a clear disaster recovery path |
-| Mobile | Mobile-focused compatibility pass | Ensures attachment sync and settings work well on phone/tablet |
+Built-in type folders: `images`, `documents`, `audio`, `video`, `archives`, and `files`.
 
 ## Quick Links
 
-- Server docs: `server/README.md`
-- Client docs: `client/obsidian-plugin/README.md`
+- Server deployment & API docs: `server/README.md`
+- Client plugin docs: `client/obsidian-plugin/README.md`
 - 中文插件使用说明: `Docs/plugin-usage.zh.md`
+- Zero-knowledge Hermes plugin docs: `server/hermes-plugin/obsidian-sync/README.md`
+- Standalone local MCP bridge docs: `server/mcp-bridge/README.md`
+- Architecture design & v0.2.0 evolution: `Docs/obsidian-sync-design.md`
