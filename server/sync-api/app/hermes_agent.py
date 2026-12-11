@@ -15,7 +15,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.config import Settings
+from app.blob_store import BlobStore
+from app.config import Settings, get_settings
 from app.models import Device, HermesQueue, Note, NoteVersion, SyncLog, Vault
 
 NONCE_LENGTH = 12
@@ -232,6 +233,7 @@ async def apply_decision(session: AsyncSession, vault_id: uuid.UUID, device_id: 
     note.path_hash = encrypted["path_hash"]
     note.path_encrypted = encrypted["path_encrypted"]
     note.content_encrypted = encrypted["content_encrypted"]
+    note.content_blob_sha256 = None
     note.dek_encrypted = encrypted["dek_encrypted"]
     note.version_vector = vector
     note.file_size = len(next_content.encode("utf-8"))
@@ -304,7 +306,12 @@ def decrypt_note(kek: bytes, note: Note) -> tuple[str, str]:
     dek = decrypt_bytes(kek, note.dek_encrypted)
     aad = note.path_hash.encode("utf-8")
     path = decrypt_bytes(dek, note.path_encrypted, aad).decode("utf-8")
-    content = decrypt_bytes(dek, note.content_encrypted, aad).decode("utf-8")
+    raw_content = note.content_encrypted
+    blob_sha = getattr(note, "content_blob_sha256", None)
+    if blob_sha:
+        settings = get_settings()
+        raw_content = BlobStore(settings.blob_storage_dir, settings.blob_inline_threshold_bytes).get(blob_sha)
+    content = decrypt_bytes(dek, raw_content, aad).decode("utf-8")
     return path, content
 
 

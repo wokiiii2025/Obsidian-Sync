@@ -7,6 +7,16 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASSWORD}@postgresql:5432/${DB_NAME}
       JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-1440}
+      LEGACY_JWT_EXPIRE_MINUTES: ${LEGACY_JWT_EXPIRE_MINUTES:-259200}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-365}
+      ALLOW_REGISTER: ${ALLOW_REGISTER:-false}
+      REGISTER_INVITE_CODE: ${REGISTER_INVITE_CODE:-}
+      ALLOW_LEGACY_PASSWORD_LOGIN: ${ALLOW_LEGACY_PASSWORD_LOGIN:-true}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-app://obsidian.md,capacitor://localhost,http://localhost,https://ob.bestool.cc}
+      BLOB_STORAGE_DIR: ${BLOB_STORAGE_DIR:-/app/blobs}
+      BLOB_INLINE_THRESHOLD_BYTES: ${BLOB_INLINE_THRESHOLD_BYTES:-65536}
       HERMES_API_KEY: ${HERMES_API_KEY}
       HERMES_AGENT_ENABLED: ${HERMES_AGENT_ENABLED:-false}
       HERMES_AGENT_VAULT_ID: ${HERMES_AGENT_VAULT_ID:-}
@@ -37,6 +47,7 @@ services:
       - "${API_BIND:-0.0.0.0:46990}:8000"
     volumes:
       - ./backups:/app/backups
+      - ./blobs:/app/blobs
       - ./rclone:/root/.config/rclone:ro
     networks:
       - onepanel

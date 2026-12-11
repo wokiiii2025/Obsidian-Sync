@@ -12,14 +12,17 @@ from pathlib import Path
 from urllib.parse import urlencode, unquote, urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy import func, select, text
 
+from app.blob_store import BlobStore
 from app.config import Settings, get_settings
 from app.database import SessionLocal
 from app.maintenance import prune_expired_data
 from app.models import Device, HermesQueue, Note, NoteVersion, SyncLog, Vault
+from app.ratelimit import client_ip_from_request, rate_limiter
+from app.realtime import realtime_hub
 
 router = APIRouter()
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -46,13 +49,23 @@ backup_lock = asyncio.Lock()
 
 
 def require_admin_token(
+    request: Request,
     x_admin_token: str | None = Header(default=None),
     settings: Settings = Depends(get_settings),
 ) -> None:
     if not settings.admin_token:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Admin panel is not configured")
-    if x_admin_token != settings.admin_token:
+    ip = client_ip_from_request(request)
+    lock_key = f"admin:{ip}"
+    if settings.rate_limit_enabled:
+        rate_limiter.check_lockout(lock_key)
+        rate_limiter.check_rate(f"admin-req:{ip}", max_requests=40, window_seconds=60)
+    if not x_admin_token or not hmac.compare_digest(x_admin_token, settings.admin_token):
+        if settings.rate_limit_enabled:
+            rate_limiter.record_failure(lock_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid admin token")
+    if settings.rate_limit_enabled:
+        rate_limiter.record_success(lock_key)
 
 
 @router.get("/admin", response_class=HTMLResponse)
@@ -71,6 +84,8 @@ async def admin_status(settings: Settings = Depends(get_settings)) -> dict:
         sync_logs = await session.scalar(select(func.count()).select_from(SyncLog))
         queue_rows = (await session.execute(select(HermesQueue.status, func.count()).group_by(HermesQueue.status))).all()
         db_now = await session.scalar(text("select now()"))
+    blob_store = BlobStore(settings.blob_storage_dir, settings.blob_inline_threshold_bytes)
+    realtime_stats = await realtime_hub.connection_counts()
     return {
         "time": datetime.now(UTC).isoformat(),
         "database_time": db_now.isoformat() if db_now else "",
@@ -85,6 +100,14 @@ async def admin_status(settings: Settings = Depends(get_settings)) -> dict:
         "backup": backup_config_snapshot(settings),
         "google_drive": google_drive_status(settings),
         "last_backup": asdict(last_backup_result) if last_backup_result else None,
+        "blob_storage": blob_store.stats(),
+        "realtime": realtime_stats,
+        "security": {
+            "allow_register": settings.allow_register,
+            "invite_code_configured": bool(settings.register_invite_code),
+            "allow_legacy_password_login": settings.allow_legacy_password_login,
+            "rate_limit_enabled": settings.rate_limit_enabled,
+        },
     }
 
 
@@ -137,6 +160,80 @@ async def run_maintenance_now(settings: Settings = Depends(get_settings)) -> dic
         prune_sync_log=settings.maintenance_prune_sync_log,
         revoke_inactive_days=settings.maintenance_revoke_inactive_days,
     )
+
+
+@router.post("/admin/api/blobs/migrate", dependencies=[Depends(require_admin_token)])
+async def migrate_inline_blobs(settings: Settings = Depends(get_settings)) -> dict:
+    blob_store = BlobStore(settings.blob_storage_dir, settings.blob_inline_threshold_bytes)
+    threshold = blob_store.inline_threshold_bytes
+    if threshold <= 0:
+        return {"migrated_notes": 0, "migrated_versions": 0, "freed_pg_bytes": 0, "blob_storage": blob_store.stats()}
+
+    migrated_notes = 0
+    migrated_versions = 0
+    freed_bytes = 0
+
+    async with SessionLocal() as session:
+        note_ids = (
+            await session.execute(
+                select(Note.id).where(
+                    Note.content_blob_sha256.is_(None),
+                    func.octet_length(Note.content_encrypted) > threshold,
+                )
+            )
+        ).scalars().all()
+        for note_id in note_ids:
+            note = await session.get(Note, note_id)
+            if note is None or note.content_blob_sha256 is not None:
+                continue
+            raw = note.content_encrypted
+            if not raw or len(raw) <= threshold:
+                continue
+            digest = blob_store.put(raw)
+            # Verify blob readability before clearing inline column
+            if len(blob_store.get(digest)) != len(raw):
+                raise RuntimeError(f"Blob verification mismatch for note {note_id}")
+            note.content_blob_sha256 = digest
+            note.content_encrypted = b""
+            migrated_notes += 1
+            freed_bytes += len(raw)
+            if migrated_notes % 25 == 0:
+                await session.commit()
+        await session.commit()
+
+        version_ids = (
+            await session.execute(
+                select(NoteVersion.id).where(
+                    NoteVersion.content_blob_sha256.is_(None),
+                    NoteVersion.content_encrypted.is_not(None),
+                    func.octet_length(NoteVersion.content_encrypted) > threshold,
+                )
+            )
+        ).scalars().all()
+        for version_id in version_ids:
+            version = await session.get(NoteVersion, version_id)
+            if version is None or version.content_blob_sha256 is not None or not version.content_encrypted:
+                continue
+            raw = version.content_encrypted
+            if len(raw) <= threshold:
+                continue
+            digest = blob_store.put(raw)
+            if len(blob_store.get(digest)) != len(raw):
+                raise RuntimeError(f"Blob verification mismatch for version {version_id}")
+            version.content_blob_sha256 = digest
+            version.content_encrypted = b""
+            migrated_versions += 1
+            freed_bytes += len(raw)
+            if migrated_versions % 25 == 0:
+                await session.commit()
+        await session.commit()
+
+    return {
+        "migrated_notes": migrated_notes,
+        "migrated_versions": migrated_versions,
+        "freed_pg_bytes": freed_bytes,
+        "blob_storage": blob_store.stats(),
+    }
 
 
 @router.get("/admin/api/google-drive/status", dependencies=[Depends(require_admin_token)])
@@ -204,7 +301,8 @@ async def run_backup(settings: Settings) -> BackupResult:
         backup_path = backup_dir / f"{backup_name}.zip"
         try:
             await pg_dump(settings, dump_path)
-            create_backup_archive(dump_path, backup_path, started)
+            blob_store = BlobStore(settings.blob_storage_dir, settings.blob_inline_threshold_bytes)
+            create_backup_archive(dump_path, backup_path, started, blob_store=blob_store)
             dump_path.unlink(missing_ok=True)
             prune_local_backups(backup_dir, settings.admin_backup_keep_local)
             uploaded = False
@@ -306,27 +404,38 @@ def prune_local_backups(backup_dir: Path, keep: int) -> None:
         file.unlink(missing_ok=True)
 
 
-def create_backup_archive(dump_path: Path, archive_path: Path, created_at: datetime) -> None:
+def create_backup_archive(
+    dump_path: Path,
+    archive_path: Path,
+    created_at: datetime,
+    blob_store: BlobStore | None = None,
+) -> None:
+    blob_entries = blob_store.iter_blob_files() if blob_store is not None else []
     manifest = {
         "app": "obsidian-sync",
         "created_at": created_at.isoformat(),
         "format": "postgresql-custom-dump",
         "database_dump": "database.dump",
+        "blob_count": len(blob_entries),
         "restore": "pg_restore --clean --if-exists --no-owner --dbname \"$DATABASE_URL\" database.dump",
     }
     restore_readme = """# Obsidian Sync Backup Restore
 
-This archive contains a PostgreSQL custom-format dump.
+This archive contains a PostgreSQL custom-format dump (and any external encrypted blobs under `blobs/`).
 
 Restore:
 
 ```bash
 unzip obsidian-sync-YYYYMMDD-HHMMSS.zip
 pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL" database.dump
+# If blobs/ directory exists, copy it to BLOB_STORAGE_DIR (/app/blobs)
 ```
 """
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.write(dump_path, "database.dump")
+        for rel_path, full_path in blob_entries:
+            # Ciphertext blobs are already incompressible; store without wasting CPU
+            archive.write(full_path, f"blobs/{rel_path}", compress_type=zipfile.ZIP_STORED)
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         archive.writestr("README-restore.md", restore_readme)
 
@@ -652,32 +761,35 @@ ADMIN_HTML = """
       if (!res.ok) throw new Error(await res.text());
       return await res.json();
     }
+    function esc(v){ return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
     function size(bytes){ return `${(bytes / 1024 / 1024).toFixed(2)} MB`; }
     async function refreshAll(){ await Promise.allSettled([loadStatus(), loadBackups(), loadHermes()]); }
     async function loadStatus(){
       const data = await api('/admin/api/status');
+      const ws = data.realtime ? data.realtime.active_connections : 0;
+      const blobs = data.blob_storage ? `${data.blob_storage.blob_count} (${size(data.blob_storage.total_bytes || 0)})` : '0';
       document.getElementById('metrics').innerHTML = [
-        ['Vaults', data.vaults], ['设备', data.devices], ['活跃文件', data.active_notes], ['历史版本', data.note_versions], ['同步日志', data.sync_logs], ['已删除', data.deleted_notes]
-      ].map(([name, value]) => `<div class="card"><div class="muted">${name}</div><div class="metric">${value}</div></div>`).join('');
+        ['Vaults', data.vaults], ['设备', data.devices], ['活跃文件', data.active_notes], ['历史版本', data.note_versions], ['同步日志', data.sync_logs], ['已删除', data.deleted_notes], ['WS 在线', ws], ['外部 Blobs', blobs]
+      ].map(([name, value]) => `<div class="card"><div class="muted">${esc(name)}</div><div class="metric">${esc(value)}</div></div>`).join('');
       const b = data.backup;
       const g = data.google_drive;
-      document.getElementById('backupConfig').innerHTML = `定时：<b class="${b.enabled ? 'ok' : 'bad'}">${b.enabled ? '开启' : '关闭'}</b>；间隔：${b.interval_hours}h；目录：<code>${b.directory}</code>；Google Drive OAuth：${g.connected ? '<span class="ok">已连接</span>' : '<span class="bad">未连接</span>'}；rclone fallback：${b.rclone_remote_configured ? '<span class="ok">已配置</span>' : '<span class="bad">未配置</span>'}`;
-      document.getElementById('googleDriveStatus').innerHTML = `OAuth：${g.configured ? '<span class="ok">已配置</span>' : '<span class="bad">未配置 Client</span>'}；连接：${g.connected ? '<span class="ok">已连接</span>' : '<span class="bad">未连接</span>'}；目录：<code>${g.folder_name}</code>`;
+      document.getElementById('backupConfig').innerHTML = `定时：<b class="${b.enabled ? 'ok' : 'bad'}">${b.enabled ? '开启' : '关闭'}</b>；间隔：${esc(b.interval_hours)}h；目录：<code>${esc(b.directory)}</code>；Google Drive OAuth：${g.connected ? '<span class="ok">已连接</span>' : '<span class="bad">未连接</span>'}；rclone fallback：${b.rclone_remote_configured ? '<span class="ok">已配置</span>' : '<span class="bad">未配置</span>'}`;
+      document.getElementById('googleDriveStatus').innerHTML = `OAuth：${g.configured ? '<span class="ok">已配置</span>' : '<span class="bad">未配置 Client</span>'}；连接：${g.connected ? '<span class="ok">已连接</span>' : '<span class="bad">未连接</span>'}；目录：<code>${esc(g.folder_name)}</code>`;
       document.getElementById('backupResult').textContent = data.last_backup ? JSON.stringify(data.last_backup) : '暂无备份记录';
       document.getElementById('hermesSummary').textContent = JSON.stringify(data.hermes_queue);
     }
     async function loadBackups(){
       const data = await api('/admin/api/backups');
-      document.getElementById('backups').innerHTML = data.files.map(file => `<tr><td><code>${file.name}</code></td><td>${size(file.size)}</td><td>${file.modified_at}</td></tr>`).join('');
+      document.getElementById('backups').innerHTML = data.files.map(file => `<tr><td><code>${esc(file.name)}</code></td><td>${size(file.size)}</td><td>${esc(file.modified_at)}</td></tr>`).join('');
     }
     async function loadHermes(){
       const data = await api('/admin/api/hermes');
-      document.getElementById('hermes').innerHTML = data.items.map(item => `<tr><td>${item.id}</td><td>${item.status}</td><td>${item.source_type || ''}</td><td>${item.created_at}</td><td>${item.preview}</td></tr>`).join('');
+      document.getElementById('hermes').innerHTML = data.items.map(item => `<tr><td>${esc(item.id)}</td><td>${esc(item.status)}</td><td>${esc(item.source_type || '')}</td><td>${esc(item.created_at)}</td><td>${esc(item.preview)}</td></tr>`).join('');
     }
     async function runBackup(){
       document.getElementById('backupResult').textContent = '备份中...';
       const data = await api('/admin/api/backups/run', { method: 'POST' });
-      document.getElementById('backupResult').innerHTML = data.ok ? `<span class="ok">成功</span> ${data.file} ${data.uploaded ? '已上传' : ''}` : `<span class="bad">失败</span> ${data.error}`;
+      document.getElementById('backupResult').innerHTML = data.ok ? `<span class="ok">成功</span> ${esc(data.file)} ${data.uploaded ? '已上传' : ''}` : `<span class="bad">失败</span> ${esc(data.error)}`;
       await loadBackups();
     }
     async function connectGoogleDrive(){

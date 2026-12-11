@@ -1,13 +1,19 @@
 import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, requestUrl, setIcon } from "obsidian";
 import { SyncApi } from "./api";
+import { ConflictDiffModal, PairingModal } from "./conflict-modal";
 import { CryptoService } from "./crypto";
-import { CONFLICT_DIR, DEFAULT_SETTINGS, LEGACY_DEFAULT_ATTACHMENT_DATE_FORMAT, LEGACY_DEFAULT_EXCLUSIONS, PROTECTED_EXCLUSIONS } from "./defaults";
+import { BASE_CACHE_FILE, CONFLICT_DIR, DEFAULT_SETTINGS, LEGACY_DEFAULT_ATTACHMENT_DATE_FORMAT, LEGACY_DEFAULT_EXCLUSIONS, PROTECTED_EXCLUSIONS } from "./defaults";
 import { isManagedAttachmentExtension, isPathSyncEnabled } from "./file-policy";
 import { t } from "./i18n";
+import { RealtimeSyncClient } from "./realtime-client";
+import { bindSecureStorageApp, canUseSecureStorage, clearNamedSecret, loadNamedSecret, storeNamedSecret } from "./secure-storage";
 import { applyVaultIdInput } from "./settings-auth";
-import { canUseSecureStorage, protectText, unprotectText } from "./secure-storage";
 import { SyncEngine } from "./sync-engine";
+import { inspectTokenExpiry } from "./token-utils";
 import type { AttachmentOrganizationMode, DeviceInfo, HermesQueueItem, Language, NoteVersionInfo, PluginSettings } from "./types";
+
+const SECRET_ID_UNLOCK_KEY = "zk-sync-unlock-key";
+const SECRET_ID_REFRESH_TOKEN = "zk-sync-refresh-token";
 
 interface RemotePluginManifest {
   id: string;
@@ -18,7 +24,21 @@ interface RemotePluginManifest {
 export default class ZeroKnowledgeSyncPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
   crypto = new CryptoService();
-  api = new SyncApi(() => this.settings.serverUrl, () => this.settings.token);
+  api = new SyncApi({
+    getServerUrls: () => this.allServerUrls(),
+    getToken: () => this.settings.token,
+    getRefreshToken: () => this.getStoredRefreshToken(),
+    getDeviceId: () => this.settings.deviceId,
+    onTokensRefreshed: async ({ token, refreshToken, deviceId }) => {
+      this.settings.token = token;
+      this.settings.deviceId = deviceId;
+      this.storeRefreshToken(refreshToken);
+      await this.saveData(this.settings);
+      this.updateStatusBar();
+    }
+  });
+  realtimeClient: RealtimeSyncClient | null = null;
+  pendingRenames = new Map<string, string>();
   intervalId: number | null = null;
   hermesAgentIntervalId: number | null = null;
   hermesAgentInitialTimeoutId: number | null = null;
@@ -36,6 +56,7 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
   latestUpdateManifest: RemotePluginManifest | null = null;
 
   async onload(): Promise<void> {
+    bindSecureStorageApp(this.app);
     await this.loadSettings();
     await this.restoreSavedUnlockKey();
     this.registerExtensions(["json"], "markdown");
@@ -104,6 +125,8 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
     });
     this.registerFileWatchers();
     this.configureInterval();
+    this.configureRealtimeSync();
+    void this.maybeUpgradeLegacyAuthVerifier();
     const initialAttachmentTimer = window.setTimeout(() => {
       this.promptInitialAttachmentOrganization().catch((error) => new Notice(t(this.settings.language, "notice.prefix", { message: error.message })));
     }, 1500);
@@ -117,6 +140,11 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
   }
 
   onunload(): void {
+    if (this.realtimeClient) {
+      this.realtimeClient.stop();
+      this.realtimeClient = null;
+    }
+    bindSecureStorageApp(null);
     if (this.intervalId !== null) {
       window.clearInterval(this.intervalId);
     }
@@ -172,21 +200,213 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
     this.configureInterval();
+    this.configureRealtimeSync();
     this.updateStatusBar();
+  }
+
+  allServerUrls(): string[] {
+    const backups = (this.settings.backupServerUrls || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return [this.settings.serverUrl, ...backups].filter(Boolean);
+  }
+
+  getStoredRefreshToken(): string {
+    return loadNamedSecret(SECRET_ID_REFRESH_TOKEN, this.settings.protectedRefreshToken) || this.settings.refreshToken || "";
+  }
+
+  storeRefreshToken(refreshToken: string | null | undefined): void {
+    if (!refreshToken) {
+      clearNamedSecret(SECRET_ID_REFRESH_TOKEN);
+      this.settings.protectedRefreshToken = "";
+      this.settings.refreshToken = "";
+      return;
+    }
+    const stored = storeNamedSecret(SECRET_ID_REFRESH_TOKEN, refreshToken);
+    if (stored.storedInNative) {
+      this.settings.protectedRefreshToken = "";
+      this.settings.refreshToken = "";
+    } else if (stored.protectedFallback) {
+      this.settings.protectedRefreshToken = stored.protectedFallback;
+      this.settings.refreshToken = "";
+    } else {
+      this.settings.protectedRefreshToken = "";
+      this.settings.refreshToken = refreshToken;
+    }
   }
 
   async unlock(password: string): Promise<void> {
-    await this.crypto.unlock(password);
+    await this.crypto.unlock(password, this.settings.kdfSalt || undefined, this.settings.cryptoVersion || 1);
     await this.saveUnlockKeyIfRemembered();
     new Notice(t(this.settings.language, "notice.unlocked"));
     this.updateStatusBar();
+    void this.maybeUpgradeLegacyAuthVerifier();
   }
 
   async forgetSavedUnlockKey(): Promise<void> {
+    clearNamedSecret(SECRET_ID_UNLOCK_KEY);
     this.settings.rememberUnlockKey = false;
     this.settings.savedUnlockKey = "";
     await this.saveSettings();
     new Notice(t(this.settings.language, "notice.savedUnlockForgotten"));
+  }
+
+  private async maybeUpgradeLegacyAuthVerifier(): Promise<void> {
+    if (
+      this.settings.hasAuthKey ||
+      !this.settings.token ||
+      !this.crypto.isUnlocked() ||
+      this.crypto.getCryptoVersion() !== 1
+    ) {
+      return;
+    }
+    try {
+      const authKey = this.crypto.deriveCurrentAuthKeyForV1();
+      await this.api.upgradeAuthVerifier(authKey);
+      this.settings.hasAuthKey = true;
+      await this.saveData(this.settings);
+    } catch {
+      // Non-fatal: will retry on next load or login
+    }
+  }
+
+  configureRealtimeSync(): void {
+    const shouldRun = Boolean(this.settings.realtimeSyncEnabled && this.settings.token && this.settings.serverUrl);
+    if (!shouldRun) {
+      if (this.realtimeClient) {
+        this.realtimeClient.stop();
+        this.realtimeClient = null;
+      }
+      return;
+    }
+    if (!this.realtimeClient) {
+      this.realtimeClient = new RealtimeSyncClient({
+        getServerUrl: () => this.api.activeServerUrl() || this.settings.serverUrl,
+        getAccessToken: () => this.api.ensureFreshAccessToken(false),
+        onSyncAvailable: () => {
+          if (this.crypto.isUnlocked()) {
+            this.syncNow().catch((error) => new Notice(t(this.settings.language, "notice.syncFailed", { message: error.message })));
+          }
+        },
+        onStatusChange: () => {
+          this.updateStatusBar();
+        }
+      });
+      this.realtimeClient.start();
+    }
+  }
+
+  async createPairingLink(): Promise<void> {
+    const pairing = await this.api.createPairing();
+    const baseUrl = (this.api.activeServerUrl() || this.settings.serverUrl).trim().replace(/\/$/, "");
+    const params = new URLSearchParams({ url: baseUrl, code: pairing.code });
+    const pairingUri = `ob-zk-sync://pair?${params.toString()}`;
+    const language = this.settings.language;
+    new PairingModal(this.app, {
+      title: t(language, "modal.pairing.title"),
+      desc: t(language, "modal.pairing.desc"),
+      pairingUri,
+      code: pairing.code,
+      expiresAt: new Date(pairing.expires_at).toLocaleString(),
+      copyLinkLabel: t(language, "modal.pairing.copy"),
+      copiedNotice: t(language, "modal.pairing.copied"),
+      closeLabel: t(language, "modal.pairing.close")
+    }).open();
+  }
+
+  async claimPairingLink(rawInput: string, deviceName: string, platform: string): Promise<void> {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      throw new Error(t(this.settings.language, "error.invalidPairingLink"));
+    }
+    let code = trimmed;
+    let targetServerUrl = this.settings.serverUrl;
+    if (trimmed.startsWith("ob-zk-sync://")) {
+      const queryStart = trimmed.indexOf("?");
+      if (queryStart < 0) {
+        throw new Error(t(this.settings.language, "error.invalidPairingLink"));
+      }
+      const params = new URLSearchParams(trimmed.slice(queryStart + 1));
+      const parsedCode = params.get("code")?.trim();
+      const parsedUrl = params.get("url")?.trim();
+      if (!parsedCode) {
+        throw new Error(t(this.settings.language, "error.invalidPairingLink"));
+      }
+      code = parsedCode;
+      if (parsedUrl) {
+        targetServerUrl = parsedUrl;
+      }
+    }
+    if (targetServerUrl) {
+      this.settings.serverUrl = targetServerUrl.replace(/\/$/, "");
+    }
+    const response = await this.api.claimPairing(code, deviceName, platform, this.settings.clientInstanceId);
+    this.settings.vaultId = response.vault_id;
+    this.settings.deviceId = response.device_id;
+    this.settings.token = response.token;
+    this.settings.cryptoVersion = response.crypto_version ?? 1;
+    this.settings.kdfSalt = response.kdf_salt ?? "";
+    this.settings.lastSync = "";
+    this.storeRefreshToken(response.refresh_token);
+    await this.saveSettings();
+    if (this.realtimeClient) {
+      this.realtimeClient.restart();
+    }
+    new Notice(t(this.settings.language, "notice.pairingClaimed"));
+  }
+
+  async openConflictDiff(recordIndex: number): Promise<void> {
+    const record = this.settings.conflictRecords?.[recordIndex];
+    if (!record) {
+      return;
+    }
+    const conflictFile = this.app.vault.getAbstractFileByPath(record.conflictPath);
+    if (!(conflictFile instanceof TFile)) {
+      return;
+    }
+    const localFile = this.app.vault.getAbstractFileByPath(record.originalPath);
+    const localText = localFile instanceof TFile ? await this.app.vault.read(localFile) : "";
+    const remoteText = await this.app.vault.read(conflictFile);
+    const language = this.settings.language;
+
+    new ConflictDiffModal(this.app, {
+      title: t(language, "modal.diff.title"),
+      originalPath: record.originalPath,
+      conflictPath: record.conflictPath,
+      localText,
+      remoteText,
+      keepLocalLabel: t(language, "modal.diff.keepLocal"),
+      useRemoteLabel: t(language, "modal.diff.useRemote"),
+      closeLabel: t(language, "modal.diff.close"),
+      onKeepLocal: async () => {
+        await this.app.vault.trash(conflictFile, true);
+        this.settings.conflictRecords.splice(recordIndex, 1);
+        await this.saveSettings();
+        new Notice(t(language, "notice.conflictKeptLocal"));
+      },
+      onUseRemote: async () => {
+        await this.restoreConflict(recordIndex);
+      }
+    }).open();
+  }
+
+  private recordLocalRename(oldPath: string, newPath: string): void {
+    if (!oldPath || !newPath || oldPath === newPath) {
+      return;
+    }
+    if (this.isExcludedPath(oldPath) || this.isExcludedPath(newPath)) {
+      return;
+    }
+    const original = this.pendingRenames.get(oldPath) ?? oldPath;
+    this.pendingRenames.delete(oldPath);
+    this.pendingRenames.set(newPath, original);
+  }
+
+  private consumePendingRenames(): Map<string, string> {
+    const snapshot = new Map(this.pendingRenames);
+    this.pendingRenames.clear();
+    return snapshot;
   }
 
   async rememberCurrentUnlockKey(): Promise<void> {
@@ -424,6 +644,9 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
     if (await this.app.vault.adapter.exists(".obsidian/zero-knowledge-sync-state.json")) {
       await this.app.vault.adapter.remove(".obsidian/zero-knowledge-sync-state.json");
     }
+    if (await this.app.vault.adapter.exists(BASE_CACHE_FILE)) {
+      await this.app.vault.adapter.remove(BASE_CACHE_FILE);
+    }
     await this.saveSettings();
     new Notice(t(this.settings.language, "notice.fullSyncStarted"));
     await this.syncNow();
@@ -467,10 +690,17 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
     if (this.syncPromise) {
       return this.syncPromise;
     }
-    const engine = new SyncEngine(this.app.vault, this.settings, this.api, this.crypto, async () => {
-      await this.saveSettings();
-      this.updateStatusBar();
-    });
+    const engine = new SyncEngine(
+      this.app.vault,
+      this.settings,
+      this.api,
+      this.crypto,
+      async () => {
+        await this.saveSettings();
+        this.updateStatusBar();
+      },
+      () => this.consumePendingRenames()
+    );
     this.syncPromise = engine.run()
       .finally(() => {
         this.syncPromise = null;
@@ -512,13 +742,15 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
   }
 
   private async restoreSavedUnlockKey(): Promise<void> {
-    if (!this.settings.rememberUnlockKey || !this.settings.savedUnlockKey) {
+    if (!this.settings.rememberUnlockKey) {
       return;
     }
-    const encodedKek = unprotectText(this.settings.savedUnlockKey);
+    const encodedKek = loadNamedSecret(SECRET_ID_UNLOCK_KEY, this.settings.savedUnlockKey);
     if (!encodedKek) {
-      this.settings.savedUnlockKey = "";
-      await this.saveData(this.settings);
+      if (this.settings.savedUnlockKey) {
+        this.settings.savedUnlockKey = "";
+        await this.saveData(this.settings);
+      }
       return;
     }
     try {
@@ -526,6 +758,7 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
       this.settings.lastSyncStatus = "idle";
       await this.saveData(this.settings);
     } catch {
+      clearNamedSecret(SECRET_ID_UNLOCK_KEY);
       this.settings.savedUnlockKey = "";
       await this.saveData(this.settings);
     }
@@ -535,15 +768,15 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
     if (!this.settings.rememberUnlockKey) {
       return false;
     }
-    const protectedKek = protectText(this.crypto.exportKek());
-    if (!protectedKek) {
+    const stored = storeNamedSecret(SECRET_ID_UNLOCK_KEY, this.crypto.exportKek());
+    if (!stored.storedInNative && !stored.protectedFallback) {
       this.settings.rememberUnlockKey = false;
       this.settings.savedUnlockKey = "";
       await this.saveSettings();
       new Notice(t(this.settings.language, "notice.secureStorageUnavailable"));
       return false;
     }
-    this.settings.savedUnlockKey = protectedKek;
+    this.settings.savedUnlockKey = stored.storedInNative ? "native-secret-storage" : stored.protectedFallback;
     await this.saveSettings();
     return true;
   }
@@ -595,7 +828,14 @@ export default class ZeroKnowledgeSyncPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("create", handler));
     this.registerEvent(this.app.vault.on("modify", handler));
     this.registerEvent(this.app.vault.on("delete", handler));
-    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.handleVaultChange(file, oldPath)));
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        if (file instanceof TFile && oldPath) {
+          this.recordLocalRename(oldPath, file.path);
+        }
+        this.handleVaultChange(file, oldPath);
+      })
+    );
   }
 
   private handleVaultChange(file: TAbstractFile, oldPath?: string): void {
@@ -871,6 +1111,8 @@ type SettingsTabId = "account" | "sync" | "files" | "attachments" | "hermes" | "
 
 class SyncSettingTab extends PluginSettingTab {
   private password = "";
+  private inviteCode = "";
+  private pairingLinkInput = "";
   private activeTab: SettingsTabId = "account";
 
   constructor(app: App, private readonly plugin: ZeroKnowledgeSyncPlugin) {
@@ -900,6 +1142,31 @@ class SyncSettingTab extends PluginSettingTab {
     this.renderTabNav(containerEl, language);
 
     if (this.activeTab === "account") {
+    const token = this.plugin.settings.token;
+    const hasRefresh = Boolean(this.plugin.getStoredRefreshToken());
+    if (token) {
+      const { expired, expiresAt } = inspectTokenExpiry(token);
+      const timeLabel = expiresAt ? expiresAt.toLocaleString() : t(language, "settings.stats.none");
+      if (expired && !hasRefresh) {
+        new Setting(containerEl)
+          .setName(t(language, "settings.tokenExpired.bannerName"))
+          .setDesc(t(language, "settings.tokenExpired.bannerDesc"));
+      } else {
+        new Setting(containerEl)
+          .setName(t(language, "settings.tokenStatus.name"))
+          .setDesc(
+            t(language, "settings.tokenStatus.valid", {
+              time: timeLabel,
+              refresh: t(language, hasRefresh ? "settings.tokenStatus.refreshOn" : "settings.tokenStatus.refreshOff")
+            })
+          );
+      }
+    } else {
+      new Setting(containerEl)
+        .setName(t(language, "settings.tokenStatus.name"))
+        .setDesc(t(language, "settings.tokenStatus.none"));
+    }
+
     new Setting(containerEl)
       .setName(t(language, "settings.serverUrl.name"))
       .setDesc(t(language, "settings.serverUrl.desc"))
@@ -909,6 +1176,19 @@ class SyncSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.serverUrl)
           .onChange(async (value) => {
             this.plugin.settings.serverUrl = value.trim();
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.backupServerUrls.name"))
+      .setDesc(t(language, "settings.backupServerUrls.desc"))
+      .addTextArea((text) =>
+        text
+          .setPlaceholder("https://backup.example.com")
+          .setValue(this.plugin.settings.backupServerUrls)
+          .onChange(async (value) => {
+            this.plugin.settings.backupServerUrls = value;
             await this.plugin.saveSettings();
           })
       );
@@ -943,6 +1223,18 @@ class SyncSettingTab extends PluginSettingTab {
           })
           .onChange((value) => {
             this.password = value;
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.inviteCode.name"))
+      .setDesc(t(language, "settings.inviteCode.desc"))
+      .addText((text) =>
+        text
+          .setPlaceholder(t(language, "settings.inviteCode.placeholder"))
+          .setValue(this.inviteCode)
+          .onChange((value) => {
+            this.inviteCode = value.trim();
           })
       );
 
@@ -1010,6 +1302,38 @@ class SyncSettingTab extends PluginSettingTab {
           }
         )
       );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.pairing.createName"))
+      .setDesc(t(language, "settings.pairing.createDesc"))
+      .addButton((button) =>
+        this.bindActionButton(
+          button.setButtonText(t(language, "settings.pairing.createButton")).setDisabled(!this.plugin.settings.token),
+          t(language, "settings.pairing.createButton"),
+          async () => {
+            await this.plugin.createPairingLink();
+          }
+        )
+      );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.pairing.importName"))
+      .setDesc(t(language, "settings.pairing.importDesc"))
+      .addText((text) =>
+        text
+          .setPlaceholder(t(language, "settings.pairing.importPlaceholder"))
+          .setValue(this.pairingLinkInput)
+          .onChange((value) => {
+            this.pairingLinkInput = value.trim();
+          })
+      )
+      .addButton((button) =>
+        this.bindActionButton(button.setButtonText(t(language, "settings.pairing.importButton")), t(language, "settings.pairing.importButton"), async () => {
+          await this.plugin.claimPairingLink(this.pairingLinkInput, this.deviceName(), this.platform());
+          this.pairingLinkInput = "";
+          this.display();
+        })
+      );
     }
 
     if (this.activeTab === "sync") {
@@ -1060,6 +1384,30 @@ class SyncSettingTab extends PluginSettingTab {
           .setValue(String(this.plugin.settings.autoSyncDebounceSeconds))
           .onChange(async (value) => {
             this.plugin.settings.autoSyncDebounceSeconds = Math.max(5, Number(value) || 60);
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.realtimeSync.name"))
+      .setDesc(t(language, "settings.realtimeSync.desc"))
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.realtimeSyncEnabled)
+          .onChange(async (value) => {
+            this.plugin.settings.realtimeSyncEnabled = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t(language, "settings.autoMerge.name"))
+      .setDesc(t(language, "settings.autoMerge.desc"))
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoMergeMarkdownConflicts)
+          .onChange(async (value) => {
+            this.plugin.settings.autoMergeMarkdownConflicts = value;
             await this.plugin.saveSettings();
           })
       );
@@ -1484,6 +1832,11 @@ class SyncSettingTab extends PluginSettingTab {
         .setName(`${record.originalPath} (${record.createdAt})`)
         .setDesc(record.conflictPath)
         .addButton((button) =>
+          this.bindActionButton(button.setButtonText(t(language, "settings.conflicts.diff")), t(language, "settings.conflicts.diff"), async () => {
+            await this.plugin.openConflictDiff(index);
+          })
+        )
+        .addButton((button) =>
           this.bindActionButton(button.setButtonText(t(language, "settings.conflicts.open")), t(language, "settings.conflicts.open"), async () => {
             const file = this.app.vault.getAbstractFileByPath(record.conflictPath);
             if (file instanceof TFile) {
@@ -1590,12 +1943,30 @@ class SyncSettingTab extends PluginSettingTab {
 
   private async register(): Promise<void> {
     await this.withPassword(async () => {
-      const response = await this.plugin.api.register(this.app.vault.getName(), this.password, this.deviceName(), this.platform(), this.plugin.settings.clientInstanceId);
+      const salt = CryptoService.generateRandomSalt();
+      const derived = this.plugin.crypto.deriveKeyMaterial(this.password, salt, 2);
+      const response = await this.plugin.api.register(this.app.vault.getName(), {
+        authKey: derived.authKey,
+        kdfSalt: derived.kdfSalt,
+        cryptoVersion: 2,
+        inviteCode: this.inviteCode || undefined,
+        deviceName: this.deviceName(),
+        platform: this.platform(),
+        clientInstanceId: this.plugin.settings.clientInstanceId
+      });
       this.plugin.settings.vaultId = response.vault_id;
       this.plugin.settings.deviceId = response.device_id;
       this.plugin.settings.token = response.token;
-      await this.plugin.unlock(this.password);
+      this.plugin.settings.cryptoVersion = response.crypto_version ?? 2;
+      this.plugin.settings.kdfSalt = response.kdf_salt ?? salt;
+      this.plugin.settings.hasAuthKey = true;
+      this.plugin.storeRefreshToken(response.refresh_token);
+      this.plugin.crypto.applyDerivedBundle(derived);
+      await this.plugin.rememberCurrentUnlockKey();
       await this.plugin.saveSettings();
+      if (this.plugin.realtimeClient) {
+        this.plugin.realtimeClient.restart();
+      }
       new Notice(t(this.plugin.settings.language, "notice.registered"));
       this.display();
     });
@@ -1620,11 +1991,40 @@ class SyncSettingTab extends PluginSettingTab {
       if (!this.plugin.settings.vaultId) {
         throw new Error(t(this.plugin.settings.language, "error.vaultIdRequired"));
       }
-      const response = await this.plugin.api.login(this.plugin.settings.vaultId, this.password, this.deviceName(), this.platform(), this.plugin.settings.clientInstanceId);
+      let cryptoVersion = this.plugin.settings.cryptoVersion || 1;
+      let kdfSalt = this.plugin.settings.kdfSalt || "";
+      let hasAuthKey = false;
+      try {
+        const params = await this.plugin.api.authParams(this.plugin.settings.vaultId);
+        cryptoVersion = params.crypto_version || 1;
+        kdfSalt = params.kdf_salt || "";
+        hasAuthKey = params.has_auth_key;
+      } catch {
+        // Fallback for older server builds without /auth/params
+      }
+
+      const derived = this.plugin.crypto.deriveKeyMaterial(this.password, kdfSalt || undefined, cryptoVersion);
+      const response = await this.plugin.api.login(this.plugin.settings.vaultId, {
+        // Send ONLY derived AuthKey when server already enrolled zero-knowledge verifier;
+        // send legacy password once during v1 -> authKey upgrade so server can auto-enroll verifier.
+        password: hasAuthKey ? undefined : this.password,
+        authKey: derived.authKey,
+        deviceName: this.deviceName(),
+        platform: this.platform(),
+        clientInstanceId: this.plugin.settings.clientInstanceId
+      });
       this.plugin.settings.deviceId = response.device_id;
       this.plugin.settings.token = response.token;
-      await this.plugin.unlock(this.password);
+      this.plugin.settings.cryptoVersion = response.crypto_version ?? cryptoVersion;
+      this.plugin.settings.kdfSalt = response.kdf_salt ?? kdfSalt;
+      this.plugin.settings.hasAuthKey = Boolean(response.has_auth_key);
+      this.plugin.storeRefreshToken(response.refresh_token);
+      this.plugin.crypto.applyDerivedBundle(derived);
+      await this.plugin.rememberCurrentUnlockKey();
       await this.plugin.saveSettings();
+      if (this.plugin.realtimeClient) {
+        this.plugin.realtimeClient.restart();
+      }
       new Notice(t(this.plugin.settings.language, "notice.loggedIn"));
       this.display();
     });

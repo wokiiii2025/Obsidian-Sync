@@ -213,6 +213,7 @@ async def write_note(
     note.path_hash = encrypted["path_hash"]
     note.path_encrypted = encrypted["path_encrypted"]
     note.content_encrypted = encrypted["content_encrypted"]
+    note.content_blob_sha256 = None
     note.dek_encrypted = encrypted["dek_encrypted"]
     note.version_vector = vector
     note.file_size = len(content.encode("utf-8"))

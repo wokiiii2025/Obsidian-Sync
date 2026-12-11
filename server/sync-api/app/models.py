@@ -14,6 +14,9 @@ class Vault(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    kdf_salt: Mapped[str | None] = mapped_column(Text)
+    crypto_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    auth_verifier_hash: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     devices: Mapped[list["Device"]] = relationship(back_populates="vault", cascade="all, delete-orphan")
@@ -29,6 +32,10 @@ class Device(Base):
     client_instance_id: Mapped[str | None] = mapped_column(Text)
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    refresh_token_hash: Mapped[str | None] = mapped_column(Text)
+    refresh_token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    previous_refresh_token_hash: Mapped[str | None] = mapped_column(Text)
+    previous_refresh_grace_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     vault: Mapped[Vault] = relationship(back_populates="devices")
@@ -42,6 +49,7 @@ class Note(Base):
     path_hash: Mapped[str] = mapped_column(Text, nullable=False)
     path_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     content_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    content_blob_sha256: Mapped[str | None] = mapped_column(Text)
     dek_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     version_vector: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     file_size: Mapped[int | None] = mapped_column(Integer)
@@ -61,6 +69,7 @@ class NoteVersion(Base):
     path_hash: Mapped[str] = mapped_column(Text, nullable=False)
     path_encrypted: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     content_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    content_blob_sha256: Mapped[str | None] = mapped_column(Text)
     dek_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
     version_vector: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     file_size: Mapped[int | None] = mapped_column(Integer)
@@ -94,3 +103,15 @@ class HermesQueue(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PairingToken(Base):
+    __tablename__ = "pairing_tokens"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    vault_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vaults.id", ondelete="CASCADE"))
+    created_by_device_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    code_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

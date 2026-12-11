@@ -3,11 +3,19 @@ import type { PluginSettings, SyncState } from "./types";
 export const DEFAULT_SETTINGS: PluginSettings = {
   language: "en",
   serverUrl: "http://127.0.0.1:8080",
+  backupServerUrls: "",
   vaultId: "",
   deviceId: "",
   clientInstanceId: "",
   clientInstancePlatform: "",
   token: "",
+  refreshToken: "",
+  protectedRefreshToken: "",
+  cryptoVersion: 1,
+  kdfSalt: "",
+  hasAuthKey: false,
+  realtimeSyncEnabled: true,
+  autoMergeMarkdownConflicts: true,
   rememberUnlockKey: false,
   savedUnlockKey: "",
   syncMode: "manual",
@@ -60,7 +68,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   lastAttachmentCleanupAt: "",
   orphanAttachments: [],
   conflictMode: "auto",
-  exclusions: ".obsidian/plugins/obsidian-zero-knowledge-sync/**\n.obsidian/zero-knowledge-sync-state.json\n.obsidian-syncignore\n._*\n**/._*\n.obsidian-conflicts/**",
+  exclusions: ".obsidian/plugins/obsidian-zero-knowledge-sync/**\n.obsidian/zero-knowledge-sync-state.json\n.obsidian/zero-knowledge-sync-bases.json\n.obsidian-syncignore\n._*\n**/._*\n.obsidian-conflicts/**",
   lastSync: "",
   lastSyncStatus: "idle",
   lastSyncStats: {
@@ -68,6 +76,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
     downloaded: 0,
     uploaded: 0,
     conflicts: 0,
+    merged: 0,
     pluginFiles: 0,
     lastStartedAt: "",
     lastFinishedAt: "",
@@ -82,11 +91,13 @@ export const DEFAULT_STATE: SyncState = {
 };
 
 export const STATE_FILE = ".obsidian/zero-knowledge-sync-state.json";
+export const BASE_CACHE_FILE = ".obsidian/zero-knowledge-sync-bases.json";
 export const CONFLICT_DIR = ".obsidian-conflicts";
 export const LEGACY_DEFAULT_EXCLUSIONS = ".obsidian/**\n.obsidian-syncignore";
 export const LEGACY_DEFAULT_ATTACHMENT_DATE_FORMAT = "YYYY/MM/DD";
 export const PROTECTED_EXCLUSIONS = [
   ".obsidian/plugins/obsidian-zero-knowledge-sync/**",
   ".obsidian-conflicts/**",
-  STATE_FILE
+  STATE_FILE,
+  BASE_CACHE_FILE
 ];

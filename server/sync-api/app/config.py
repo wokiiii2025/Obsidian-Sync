@@ -7,7 +7,26 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://syncuser:change-me@localhost:5432/obsidian_sync"
     jwt_secret: str = "change-me"
     jwt_algorithm: str = "HS256"
-    jwt_expire_minutes: int = 60 * 24 * 30
+    # Short-lived access token for clients supporting refresh token rotation (default: 24h)
+    jwt_expire_minutes: int = 60 * 24
+    # Fallback access token TTL for legacy v0.1.x clients that do not support refresh rotation (default: 180d)
+    legacy_jwt_expire_minutes: int = 60 * 24 * 180
+    # Rotating refresh token lifetime (default: 365d)
+    refresh_token_expire_days: int = 365
+    # Pairing code lifetime in seconds (default: 5 min)
+    pairing_code_expire_seconds: int = 300
+
+    # Security hardening controls
+    allow_register: bool = False
+    register_invite_code: str = ""
+    allow_legacy_password_login: bool = True
+    rate_limit_enabled: bool = True
+    cors_allow_origins: str = "app://obsidian.md,capacitor://localhost,http://localhost,https://ob.bestool.cc"
+
+    # Content-addressed encrypted blob offloading (reduces PostgreSQL bloat)
+    blob_storage_dir: str = "/app/blobs"
+    blob_inline_threshold_bytes: int = 65536
+
     hermes_api_key: str = "change-me"
     hermes_agent_enabled: bool = False
     hermes_agent_vault_id: str = ""
@@ -50,13 +69,17 @@ class Settings(BaseSettings):
     maintenance_retention_days: int = 30
     # 版本历史保留条数；0 = 不裁剪（默认，避免删掉用户的版本历史）。
     maintenance_keep_versions: int = 0
-    # 同步日志裁剪；默认关闭。开启前提：客户端支持"日志缺口 -> 全量重同步"，
+    # 同步日志裁剪；默认关闭。开启前提：客户端支持"日志缺口 -> 安全全量对账"，
     # 否则离线超过 retention_days 的设备会漏掉删除事件，甚至把已删笔记重新推回。
     maintenance_prune_sync_log: bool = False
     # 自动吊销长期未活动设备的天数；0 = 不自动吊销（默认，避免误杀备用设备）。
     maintenance_revoke_inactive_days: int = 0
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    def cors_origins_list(self) -> list[str]:
+        origins = [item.strip() for item in self.cors_allow_origins.split(",") if item.strip()]
+        return origins or ["app://obsidian.md", "capacitor://localhost", "http://localhost"]
 
 
 @lru_cache

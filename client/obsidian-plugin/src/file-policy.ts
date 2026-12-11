@@ -116,7 +116,12 @@ function isProtectedPluginPath(path: string): boolean {
 }
 
 function isSyncStatePath(path: string): boolean {
-  return path === ".obsidian/zero-knowledge-sync-state.json" || path.startsWith(".obsidian/zero-knowledge-sync-state.json.");
+  return (
+    path === ".obsidian/zero-knowledge-sync-state.json" ||
+    path.startsWith(".obsidian/zero-knowledge-sync-state.json.") ||
+    path === ".obsidian/zero-knowledge-sync-bases.json" ||
+    path.startsWith(".obsidian/zero-knowledge-sync-bases.json.")
+  );
 }
 
 function isDeviceSpecificConfigPath(path: string): boolean {

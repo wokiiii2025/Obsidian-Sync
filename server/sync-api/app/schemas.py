@@ -23,40 +23,113 @@ Base64Bytes = Annotated[
 ]
 
 
+class AuthParamsResponse(BaseModel):
+    crypto_version: int = 1
+    kdf_salt: str
+    has_auth_key: bool = False
+
+
 class RegisterRequest(BaseModel):
     vault_name: str = Field(min_length=1, max_length=200)
-    password: str = Field(min_length=8)
+    password: str | None = Field(default=None, min_length=8, max_length=512)
+    auth_key: str | None = Field(default=None, min_length=16, max_length=512)
+    kdf_salt: str | None = Field(default=None, max_length=128)
+    crypto_version: int = Field(default=1, ge=1, le=2)
     device_name: str | None = None
     platform: str | None = None
     client_instance_id: str | None = Field(default=None, max_length=200)
+    supports_refresh: bool = False
 
 
 class RegisterResponse(BaseModel):
     vault_id: uuid.UUID
     device_id: uuid.UUID
     token: str
+    refresh_token: str | None = None
+    expires_at: datetime | None = None
+    crypto_version: int = 1
+    kdf_salt: str | None = None
 
 
 class LoginRequest(BaseModel):
     vault_id: uuid.UUID
-    password: str
+    password: str | None = Field(default=None, max_length=512)
+    auth_key: str | None = Field(default=None, min_length=16, max_length=512)
     device_name: str | None = None
     platform: str | None = None
     client_instance_id: str | None = Field(default=None, max_length=200)
+    supports_refresh: bool = False
 
 
 class LoginResponse(BaseModel):
     token: str
     device_id: uuid.UUID
+    refresh_token: str | None = None
+    expires_at: datetime | None = None
+    crypto_version: int = 1
+    kdf_salt: str | None = None
+    has_auth_key: bool = False
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=16, max_length=512)
+    device_id: uuid.UUID | None = None
+
+
+class RefreshResponse(BaseModel):
+    token: str
+    refresh_token: str
+    device_id: uuid.UUID
+    expires_at: datetime
+
+
+class LogoutResponse(BaseModel):
+    status: str
+
+
+class UpgradeAuthRequest(BaseModel):
+    auth_key: str = Field(min_length=16, max_length=512)
+
+
+class UpgradeAuthResponse(BaseModel):
+    status: str
+    has_auth_key: bool = True
+
+
+class PairingCreateResponse(BaseModel):
+    code: str
+    vault_id: uuid.UUID
+    expires_at: datetime
+    crypto_version: int = 1
+    kdf_salt: str | None = None
+
+
+class PairingClaimRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=256)
+    device_name: str | None = None
+    platform: str | None = None
+    client_instance_id: str | None = Field(default=None, max_length=200)
+    supports_refresh: bool = True
+
+
+class PairingClaimResponse(BaseModel):
+    vault_id: uuid.UUID
+    device_id: uuid.UUID
+    token: str
+    refresh_token: str
+    expires_at: datetime
+    crypto_version: int = 1
+    kdf_salt: str | None = None
 
 
 class PushChange(BaseModel):
-    path_hash: str
+    path_hash: str = Field(min_length=1, max_length=256)
+    old_path_hash: str | None = Field(default=None, max_length=256)
     encrypted_path: Base64Bytes
     encrypted_content: Base64Bytes | None = None
     encrypted_dek: Base64Bytes | None = None
     version_vector: dict[str, int] = Field(default_factory=dict)
-    operation: Literal["create", "update", "delete"]
+    operation: Literal["create", "update", "delete", "rename"]
     file_size: int | None = None
     mime_type: str = "text/markdown"
 
@@ -105,6 +178,27 @@ class ChangesResponse(BaseModel):
     next_cursor: int | None = None
     has_more: bool = False
     checkpoint: datetime
+    log_gap: bool = False
+    min_available_synced_at: datetime | None = None
+
+
+class SnapshotNoteItem(BaseModel):
+    note_id: uuid.UUID
+    path_hash: str
+    encrypted_path: Base64Bytes
+    encrypted_content: Base64Bytes
+    encrypted_dek: Base64Bytes
+    version_vector: dict[str, int]
+    file_size: int | None = None
+    mime_type: str = "text/markdown"
+    modified_at: datetime
+
+
+class SnapshotResponse(BaseModel):
+    notes: list[SnapshotNoteItem]
+    next_offset: int | None = None
+    has_more: bool = False
+    checkpoint: datetime
 
 
 class ResolveRequest(BaseModel):
@@ -149,6 +243,7 @@ class HermesQueueCompleteResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    version: str = "0.2.0"
 
 
 class NoteVersionInfo(BaseModel):

@@ -61,3 +61,55 @@
   border-color: var(--interactive-accent);
   color: var(--text-on-accent);
 }
+
+.zk-sync-diff-modal .zk-sync-diff-meta {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-bottom: 10px;
+  word-break: break-all;
+}
+
+.zk-sync-diff-body {
+  background: var(--background-primary-alt);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  max-height: 55vh;
+  overflow: auto;
+  padding: 8px;
+  margin-bottom: 12px;
+}
+
+.zk-sync-diff-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 1px 4px;
+}
+
+.zk-sync-diff-line.is-add {
+  background: rgba(46, 160, 67, 0.18);
+  color: var(--text-success);
+}
+
+.zk-sync-diff-line.is-del {
+  background: rgba(248, 81, 73, 0.18);
+  color: var(--text-error);
+}
+
+.zk-sync-pairing-uri {
+  background: var(--background-primary-alt);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+.zk-sync-pairing-expiry {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-bottom: 8px;
+}
